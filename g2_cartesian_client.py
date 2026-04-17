@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""G2 末端位姿推理客户端 V2
+
+改动：
+1. 启动后先回到待机位（HOME_POSE）
+2. 回待机位后给 4080 发一次 reset，清空策略历史
+3. 支持通过命令行覆盖待机位、跳过回家、跳过 reset
+"""
+
+import sys
+import time
+import pickle
+import argparse
+import numpy as np
+import agibot_gdk
+
+try:
+    import zmq
+except ImportError:
+    sys.exit("pip install pyzmq")
+
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+
+CAMERA_TYPE_MAP = {
+    "head_color": agibot_gdk.CameraType.kHeadColor,
+    "hand_left": agibot_gdk.CameraType.kHandLeftColor,
+}
+
+# 默认待机位：先用你之前测到的稳定待机附近位姿
+# 后续你可以改成“正式采集数据时统一起始位的均值”
+DEFAULT_HOME_POSE = np.array([
+    0.2934, 0.3766, 0.7991,      # x, y, z
+    -0.4474, 0.5066, -0.5361, 0.5058  # qx, qy, qz, qw
+], dtype=np.float32)
+DEFAULT_HOME_GRIPPER = 0.0  # 张开
+
+
+def normalize_quat(q):
+    q = np.array(q, dtype=np.float64)
+    n = np.linalg.norm(q)
+    if n < 1e-8:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    return q / n
+
+
+def get_image(camera, cam_name, img_w, img_h):
+    cam_type = CAMERA_TYPE_MAP.get(cam_name)
+    if cam_type is None:
+        return None
+    img = camera.get_latest_image(cam_type, 500.0)
+    if img is None:
+        return None
+    try:
+        data = np.array(img.data, dtype=np.uint8)
+        h, w = img.height, img.width
+        if len(data) == h * w * 3:
+            image = data.reshape((h, w, 3))
+        elif HAS_CV2:
+            image = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            if image is not None:
+                image = image[:, :, ::-1].copy()
+            else:
+                return None
+        else:
+            return None
+        if (w, h) != (img_w, img_h) and HAS_CV2:
+            image = cv2.resize(image, (img_w, img_h))
+        return image
+    except Exception:
+        return None
+
+
+def get_end_pose(tf):
+    t = tf.get_tf_from_base_link("arm_l_end_link")
+    q = normalize_quat([
+        t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w
+    ])
+    return np.array([
+        t.translation.x, t.translation.y, t.translation.z,
+        q[0], q[1], q[2], q[3]
+    ], dtype=np.float32)
+
+
+def get_right_end_pose(tf):
+    t = tf.get_tf_from_base_link("arm_r_end_link")
+    q = normalize_quat([
+        t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w
+    ])
+    return np.array([
+        t.translation.x, t.translation.y, t.translation.z,
+        q[0], q[1], q[2], q[3]
+    ], dtype=np.float32)
+
+
+def get_gripper(robot):
+    try:
+        es = robot.get_end_state()
+        states = es.get("left_end_state", {}).get("end_states", [])
+        if states:
+            return float(np.clip(states[0].get("position", 0.0), 0, 1))
+    except Exception:
+        pass
+    return 0.0
+
+
+def lerp3(a, b, t):
+    return [a[i] + (b[i] - a[i]) * t for i in range(3)]
+
+
+def slerp(q1, q2, t):
+    """四元数球面插值"""
+    q1 = normalize_quat(q1)
+    q2 = normalize_quat(q2)
+    dot = np.clip(np.dot(q1, q2), -1.0, 1.0)
+    if dot < 0:
+        q2 = -q2
+        dot = -dot
+    if dot > 0.9995:
+        return normalize_quat(q1 + t * (q2 - q1))
+    theta0 = np.arccos(dot)
+    theta = theta0 * t
+    sin_theta = np.sin(theta)
+    sin_theta0 = np.sin(theta0)
+    s1 = np.cos(theta) - dot * sin_theta / sin_theta0
+    s2 = sin_theta / sin_theta0
+    return normalize_quat(s1 * q1 + s2 * q2)
+
+
+def servo_move(robot, tf, target_pose, gripper_val,
+               duration=0.5, rate_hz=50, lifetime=0.2):
+    """插值移动到目标末端位姿"""
+    target_pose = np.array(target_pose, dtype=np.float64)
+    target_pose[3:7] = normalize_quat(target_pose[3:7])
+
+    cur = get_end_pose(tf).astype(np.float64)
+    right = get_right_end_pose(tf).astype(np.float64)
+
+    cur_pos = cur[:3].tolist()
+    cur_q = cur[3:7].tolist()
+    right_pos = right[:3].tolist()
+    right_q = right[3:7].tolist()
+
+    tgt_pos = target_pose[:3].tolist()
+    tgt_q = target_pose[3:7].tolist()
+
+    steps = max(1, int(duration * rate_hz))
+    period = 1.0 / rate_hz
+    next_t = time.monotonic()
+    ok_count = 0
+
+    for i in range(steps):
+        alpha = (i + 1) / steps
+        ip = lerp3(cur_pos, tgt_pos, alpha)
+        iq = slerp(cur_q, tgt_q, alpha)
+
+        end_pose = agibot_gdk.EndEffectorPose()
+        end_pose.life_time = lifetime
+        end_pose.group = int(agibot_gdk.EndEffectorControlGroup.kBothArms)
+
+        end_pose.left_end_effector_pose.position.x = float(ip[0])
+        end_pose.left_end_effector_pose.position.y = float(ip[1])
+        end_pose.left_end_effector_pose.position.z = float(ip[2])
+        end_pose.left_end_effector_pose.orientation.x = float(iq[0])
+        end_pose.left_end_effector_pose.orientation.y = float(iq[1])
+        end_pose.left_end_effector_pose.orientation.z = float(iq[2])
+        end_pose.left_end_effector_pose.orientation.w = float(iq[3])
+
+        # 右臂保持不动
+        end_pose.right_end_effector_pose.position.x = float(right_pos[0])
+        end_pose.right_end_effector_pose.position.y = float(right_pos[1])
+        end_pose.right_end_effector_pose.position.z = float(right_pos[2])
+        end_pose.right_end_effector_pose.orientation.x = float(right_q[0])
+        end_pose.right_end_effector_pose.orientation.y = float(right_q[1])
+        end_pose.right_end_effector_pose.orientation.z = float(right_q[2])
+        end_pose.right_end_effector_pose.orientation.w = float(right_q[3])
+
+        try:
+            robot.end_effector_pose_control(end_pose)
+            ok_count += 1
+        except Exception as e:
+            print(f"\n  末端控制失败: {e}")
+
+        next_t += period
+        wait = next_t - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+
+    # 夹爪
+    try:
+        robot.move_ee_pos({
+            "left_ee_state": {
+                "joint_position": float(np.clip(gripper_val, 0, 1))
+            }
+        })
+    except Exception as e:
+        print(f"\n  夹爪控制失败: {e}")
+
+    return ok_count == steps
+
+
+def move_to_home(robot, tf, home_pose, home_gripper, duration):
+    print("\n[G2] 先回到待机位...")
+    ok = servo_move(
+        robot, tf,
+        home_pose,
+        home_gripper,
+        duration=duration,
+        rate_hz=50,
+        lifetime=0.2
+    )
+    time.sleep(1.0)
+    pose = get_end_pose(tf)
+    print(f"[G2] 待机位就绪: pos=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f}) ok={ok}")
+    return ok
+
+
+def reset_policy(sock):
+    try:
+        sock.send(pickle.dumps({"command": "reset"}))
+        resp = pickle.loads(sock.recv())
+        if resp.get("status") == "ok":
+            print("[G2] 已通知 4080 重置策略历史")
+            return True
+        print(f"[G2] reset 返回异常: {resp}")
+        return False
+    except Exception as e:
+        print(f"[G2] reset 失败: {e}")
+        return False
+
+
+def build_obs(robot, camera, tf, cameras, img_w, img_h):
+    cur_pose = get_end_pose(tf)
+    gripper = get_gripper(robot)
+    end_pose_obs = np.append(cur_pose, gripper)
+
+    js = robot.get_joint_states()
+    all_pos = np.array([s["motor_position"] for s in js["states"]], dtype=np.float32)
+
+    obs = {
+        "end_pose": end_pose_obs,
+        "joint_positions": all_pos,
+        "images": {}
+    }
+
+    for i, cn in enumerate(cameras):
+        img = get_image(camera, cn, img_w, img_h)
+        if img is not None and HAS_CV2:
+            _, enc = cv2.imencode(
+                ".jpg", img[:, :, ::-1],
+                [cv2.IMWRITE_JPEG_QUALITY, 80]
+            )
+            obs["images"][f"camera_{i}"] = enc.tobytes()
+        else:
+            obs["images"][f"camera_{i}"] = np.zeros(
+                (img_h, img_w, 3), dtype=np.uint8
+            ).tobytes()
+    return obs
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cameras", nargs="+", default=["head_color", "hand_left"])
+    parser.add_argument("--img-w", type=int, default=320)
+    parser.add_argument("--img-h", type=int, default=240)
+    parser.add_argument("--policy-ip", default="10.42.1.200")
+    parser.add_argument("--port", type=int, default=5555)
+    parser.add_argument("--step-duration", type=float, default=0.5,
+                        help="每步执行时长(s)")
+    parser.add_argument("--max-duration", type=float, default=60.0)
+    parser.add_argument("--home-duration", type=float, default=2.0,
+                        help="回待机位时长(s)")
+    parser.add_argument("--home-pose", nargs=7, type=float,
+                        default=DEFAULT_HOME_POSE.tolist(),
+                        metavar=("X", "Y", "Z", "QX", "QY", "QZ", "QW"))
+    parser.add_argument("--home-gripper", type=float, default=DEFAULT_HOME_GRIPPER)
+    parser.add_argument("--skip-home", action="store_true",
+                        help="跳过回待机位")
+    parser.add_argument("--skip-reset", action="store_true",
+                        help="跳过给 4080 发 reset")
+    args = parser.parse_args()
+
+    home_pose = np.array(args.home_pose, dtype=np.float32)
+    home_pose[3:7] = normalize_quat(home_pose[3:7])
+
+    print("[G2] 初始化...")
+    agibot_gdk.gdk_init()
+    time.sleep(0.5)
+    robot = agibot_gdk.Robot()
+    time.sleep(1.0)
+    camera = agibot_gdk.Camera()
+    time.sleep(2.0)
+    tf = agibot_gdk.TF()
+    time.sleep(1.0)
+    print("[G2] 初始化完成!")
+
+    # 低头
+    try:
+        robot.move_head_joint([0.0, 0.0, 0.3], [0.2, 0.2, 0.2])
+        time.sleep(1.5)
+    except Exception as e:
+        print(f"[G2] 低头失败: {e}")
+
+    pose = get_end_pose(tf)
+    print(f"当前末端: pos=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f})")
+
+    ctx = zmq.Context()
+    sock = ctx.socket(zmq.REQ)
+    sock.connect(f"tcp://{args.policy_ip}:{args.port}")
+    sock.setsockopt(zmq.RCVTIMEO, 10000)
+    sock.setsockopt(zmq.SNDTIMEO, 3000)
+
+    if not args.skip_home:
+        move_to_home(robot, tf, home_pose, args.home_gripper, args.home_duration)
+
+    if not args.skip_reset:
+        reset_policy(sock)
+
+    print("\n[G2 末端位姿推理客户端 V2]")
+    print(f"  连接: tcp://{args.policy_ip}:{args.port}")
+    print(f"  每步时长: {args.step_duration}s")
+    print(f"  总时长: {args.max_duration}s")
+    print(f"  待机位: {home_pose.round(4).tolist()}")
+    print(f"  ⚠️ 准备好急停按钮!\n")
+
+    t_start = time.monotonic()
+    total_steps = 0
+    infer_rounds = 0
+    action_queue = []
+    action_idx = 0
+
+    try:
+        while True:
+            elapsed = time.monotonic() - t_start
+            if elapsed > args.max_duration:
+                print(f"\n  ⏱ {args.max_duration}s")
+                break
+
+            # 需要新动作?
+            if action_idx >= len(action_queue):
+                obs = build_obs(
+                    robot, camera, tf,
+                    args.cameras, args.img_w, args.img_h
+                )
+
+                try:
+                    sock.send(pickle.dumps(obs))
+                    resp = pickle.loads(sock.recv())
+                except zmq.Again:
+                    print("\n  超时...")
+                    continue
+                except Exception as e:
+                    print(f"\n  通信错误: {e}")
+                    continue
+
+                if resp.get("status") != "ok" or not resp.get("actions"):
+                    print(f"\n  返回异常: {resp}")
+                    continue
+
+                action_queue = [np.array(a, dtype=np.float32) for a in resp["actions"]]
+                action_idx = 0
+                infer_rounds += 1
+
+                raw = np.array(resp["actions"], dtype=np.float32)
+                print(
+                    f"\n  [推理#{infer_rounds}] "
+                    f"pos范围[{raw[:, :3].min():.3f},{raw[:, :3].max():.3f}] "
+                    f"夹爪[{raw[:, 7].min():.3f},{raw[:, 7].max():.3f}]"
+                )
+
+            # 执行当前步：插值移动
+            target = action_queue[action_idx]
+            if len(target) < 8:
+                print(f"\n  动作维度异常: len={len(target)}")
+                action_idx += 1
+                continue
+
+            target[3:7] = normalize_quat(target[3:7])
+            gripper_val = float(target[7])
+
+            ok = servo_move(
+                robot, tf, target, gripper_val,
+                duration=args.step_duration,
+                rate_hz=50,
+                lifetime=0.2
+            )
+
+            action_idx += 1
+            total_steps += 1
+
+            cur = get_end_pose(tf)
+            print(
+                f"  [{elapsed:.1f}s] 步={total_steps} "
+                f"pos=({cur[0]:.3f},{cur[1]:.3f},{cur[2]:.3f}) "
+                f"夹爪={gripper_val:.2f} ok={ok}"
+            )
+
+    except KeyboardInterrupt:
+        print("\n\n  中断!")
+    finally:
+        sock.close()
+        ctx.term()
+        try:
+            agibot_gdk.gdk_release()
+        except Exception:
+            pass
+        print(f"\n  结束: {total_steps}步, {infer_rounds}次推理")
+
+
+if __name__ == "__main__":
+    main()

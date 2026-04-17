@@ -1,0 +1,8 @@
+{
+  "num_steps": 76,
+  "freq": 10.0,
+  "cameras": [
+    "head_color",
+    "hand_left"
+  ]
+}
